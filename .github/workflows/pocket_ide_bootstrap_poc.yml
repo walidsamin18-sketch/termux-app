@@ -67,6 +67,22 @@ jobs:
           df -h
           docker system df || true
 
+      # Build the package-builder from the same pinned source revision used below.
+      # This ensures the builder includes the Android NDK version required by that revision.
+      - name: Build version-matched Termux package-builder image
+        run: |
+          docker build \
+            --file third_party/termux-packages/scripts/Dockerfile \
+            --tag pocket-ide/package-builder:fb44d31 \
+            third_party/termux-packages/scripts
+
+          docker run --rm --entrypoint bash pocket-ide/package-builder:fb44d31 -lc '
+            NDK="$HOME/lib/android-ndk-r28c"
+            test -d "$NDK"
+            grep -q "Pkg.Revision = 28" "$NDK/source.properties"
+            echo "Verified Android NDK 28c at $NDK"
+          '
+
       - name: Configure custom package identity and neutralize official APT mirrors
         env:
           APP_ID: ${{ inputs.app_package_name }}
@@ -129,6 +145,7 @@ jobs:
       - name: Build minimal aarch64 bootstrap inside Termux Docker builder
         env:
           INCLUDE_OPENSSH: ${{ inputs.include_openssh }}
+          TERMUX_BUILDER_IMAGE_NAME: pocket-ide/package-builder:fb44d31
         run: |
           cd third_party/termux-packages
           POST_PKGS="git,ripgrep,netcat-openbsd"
