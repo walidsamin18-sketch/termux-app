@@ -1,0 +1,171 @@
+name: Pocket IDE — Stage 3 Bootstrap PoC (aarch64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_package_name:
+        description: 'Target Android applicationId / TERMUX_APP__PACKAGE_NAME'
+        required: true
+        default: 'com.pocket.ide'
+        type: string
+      include_openssh:
+        description: 'Include openssh in bootstrap-aarch64.zip'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-bootstrap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout Pocket IDE repository
+        uses: actions/checkout@v4
+
+      - name: Validate target package identity
+        env:
+          APP_ID: ${{ inputs.app_package_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          app_id = os.environ["APP_ID"]
+          if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+", app_id):
+              sys.exit(f"Invalid Android applicationId: {app_id}")
+          if len(app_id) > 21:
+              sys.exit(f"applicationId '{app_id}' exceeds 21-char Termux safe limit (length={len(app_id)})")
+          if app_id == "com.termux":
+              sys.exit("Refusing to build custom bootstrap with official com.termux package ID")
+          print(f"Validated custom package identity: {app_id} (len={len(app_id)})")
+          PY
+
+      - name: Checkout termux-packages (pinned infra-improvs commit)
+        uses: actions/checkout@v4
+        with:
+          repository: agnostic-apollo/termux-packages
+          ref: fb44d31f3445d7efd2cee6dada47aa19401c1329
+          fetch-depth: 1
+          path: third_party/termux-packages
+
+      - name: Verify pinned termux-packages commit SHA and record disk usage
+        run: |
+          EXPECTED_SHA="fb44d31f3445d7efd2cee6dada47aa19401c1329"
+          ACTUAL_SHA="$(git -C third_party/termux-packages rev-parse HEAD)"
+          echo "Expected termux-packages SHA: ${EXPECTED_SHA}"
+          echo "Actual termux-packages SHA:   ${ACTUAL_SHA}"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::Checked-out termux-packages commit mismatch (${ACTUAL_SHA} != ${EXPECTED_SHA})"
+            exit 1
+          fi
+          echo "=== Disk usage before Docker bootstrap build ==="
+          df -h
+          docker system df || true
+
+      - name: Configure custom package identity and neutralize official APT mirrors
+        env:
+          APP_ID: ${{ inputs.app_package_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          app_id = os.environ["APP_ID"]
+          tp_root = Path("third_party/termux-packages")
+
+          # 1. Set TERMUX_APP__PACKAGE_NAME in scripts/properties.sh
+          props_path = tp_root / "scripts" / "properties.sh"
+          props = props_path.read_text()
+          old = 'TERMUX_APP__PACKAGE_NAME="com.termux"'
+          new = f'TERMUX_APP__PACKAGE_NAME="{app_id}"'
+          assert props.count(old) == 1, f"Expected 1 occurrence of {old}, found {props.count(old)}"
+          props_path.write_text(props.replace(old, new, 1))
+
+          # 2. Neutralize packages/apt/build.sh sources.list so official com.termux repos are never configured
+          apt_build_path = tp_root / "packages" / "apt" / "build.sh"
+          apt_build = apt_build_path.read_text()
+          old_sources_block = (
+              '\t{\n'
+              '\t\techo "# The main termux repository, with cloudflare cache"\n'
+              '\t\techo "deb https://packages-cf.termux.dev/apt/termux-main/ stable main"\n'
+              '\t\techo "# The main termux repository, without cloudflare cache"\n'
+              '\t\techo "# deb https://packages.termux.dev/apt/termux-main/ stable main"\n'
+              '\t} > $TERMUX_PREFIX/etc/apt/sources.list'
+          )
+          new_sources_block = (
+              '\t{\n'
+              f'\t\techo "# Pocket IDE ({app_id}) custom-prefix bootstrap."\n'
+              '\t\techo "# Official Termux APT repositories are intentionally disabled because"\n'
+              '\t\techo "# upstream packages target the default Termux prefix."\n'
+              '\t} > $TERMUX_PREFIX/etc/apt/sources.list'
+          )
+          assert apt_build.count(old_sources_block) == 1, "Failed to locate expected sources.list block in packages/apt/build.sh"
+          patched_apt_build = apt_build.replace(old_sources_block, new_sources_block, 1)
+          assert "termux.dev" not in patched_apt_build, "Unexpected termux.dev URL remained in packages/apt/build.sh"
+          apt_build_path.write_text(patched_apt_build)
+
+          # 3. Neutralize official Termux mirror definitions in termux-tools so `pkg` cannot rewrite sources.list
+          tools_build_path = tp_root / "packages" / "termux-tools" / "build.sh"
+          tools_build = tools_build_path.read_text()
+          marker = 'TERMUX_PKG_CONFFILES="$(cat "$TERMUX_PKG_BUILDDIR/conffiles")"'
+          assert tools_build.count(marker) == 1, "Failed to locate conffiles marker in packages/termux-tools/build.sh"
+          neutralize_mirrors = (
+              '\tTERMUX_PKG_CONFFILES="$(cat "$TERMUX_PKG_BUILDDIR/conffiles")"\n'
+              '\tif [ -d "$TERMUX_PREFIX/etc/termux/mirrors" ]; then\n'
+              '\t\tfind "$TERMUX_PREFIX/etc/termux/mirrors" -type l -delete\n'
+              '\t\tfind "$TERMUX_PREFIX/etc/termux/mirrors" -type f -exec sh -c \\\n'
+              f'\t\t\t\'echo "# Official Termux mirrors disabled for {app_id}" > "$1"\' _ {{}} \\;\n'
+              '\tfi'
+          )
+          tools_build_path.write_text(tools_build.replace(marker, neutralize_mirrors, 1))
+          print("Successfully patched properties.sh, apt/build.sh, and termux-tools/build.sh")
+          PY
+
+      - name: Build minimal aarch64 bootstrap inside Termux Docker builder
+        env:
+          INCLUDE_OPENSSH: ${{ inputs.include_openssh }}
+        run: |
+          cd third_party/termux-packages
+          POST_PKGS="git,ripgrep,netcat-openbsd"
+          if [ "$INCLUDE_OPENSSH" = "true" ]; then
+            POST_PKGS="${POST_PKGS},openssh"
+          fi
+          echo "Building aarch64 bootstrap with --packages-post-additional: ${POST_PKGS}"
+          ./scripts/run-docker.sh ./scripts/build-bootstraps.sh \
+            --architectures aarch64 \
+            --no-build-unneeded-subpackages \
+            --packages-post-additional "$POST_PKGS"
+
+      - name: Record disk and Docker usage after bootstrap build
+        if: always()
+        run: |
+          echo "=== Disk usage after Docker bootstrap build ==="
+          df -h
+          docker system df || true
+
+      - name: Verify bootstrap archive integrity, prefix, and APT safety
+        env:
+          APP_ID: ${{ inputs.app_package_name }}
+          EXPECT_OPENSSH: ${{ inputs.include_openssh }}
+        run: |
+          set -o pipefail
+          cp third_party/termux-packages/bootstrap-aarch64.zip ./bootstrap-aarch64.zip
+          sha256sum bootstrap-aarch64.zip > bootstrap-aarch64.zip.sha256
+          chmod +x scripts/verify_pocket_ide_bootstrap.sh
+          ./scripts/verify_pocket_ide_bootstrap.sh ./bootstrap-aarch64.zip "$APP_ID" | tee bootstrap-verification.txt
+
+      - name: Upload bootstrap-aarch64.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pocket-ide-bootstrap-aarch64-${{ inputs.app_package_name }}
+          path: |
+            bootstrap-aarch64.zip
+            bootstrap-aarch64.zip.sha256
+            bootstrap-verification.txt
+          if-no-files-found: error
+          retention-days: 14
