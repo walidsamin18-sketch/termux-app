@@ -1,3 +1,4 @@
+
 name: Pocket IDE — Stage 3 Bootstrap PoC (aarch64)
 
 on:
@@ -139,7 +140,25 @@ jobs:
               '\tfi'
           )
           tools_build_path.write_text(tools_build.replace(marker, neutralize_mirrors, 1))
-          print("Successfully patched properties.sh, apt/build.sh, and termux-tools/build.sh")
+
+          # 4. Replace Codeberg-generated Foot archive with the official release archive.
+          # Keep the pinned SHA-256 unchanged.
+          foot_build_path = tp_root / "x11-packages" / "foot" / "build.sh"
+          foot_build = foot_build_path.read_text()
+
+          old_foot_url = 'TERMUX_PKG_SRCURL=https://codeberg.org/dnkl/foot/archive/${TERMUX_PKG_VERSION}.tar.gz'
+          new_foot_url = 'TERMUX_PKG_SRCURL=https://codeberg.org/dnkl/foot/releases/download/${TERMUX_PKG_VERSION}/foot-${TERMUX_PKG_VERSION}.tar.gz'
+
+          expected_foot_sha = 'TERMUX_PKG_SHA256=02072b8f0aaf26907b6b02293c875539ce52fc59079344e7cf811ab03394cfa3'
+
+          assert foot_build.count(old_foot_url) == 1, "Expected original Foot source URL not found"
+          assert foot_build.count(expected_foot_sha) == 1, "Unexpected Foot SHA-256 value; refusing to patch"
+
+          foot_build = foot_build.replace(old_foot_url, new_foot_url, 1)
+          foot_build_path.write_text(foot_build)
+
+          print("Successfully patched package identity, APT isolation, and Foot release URL.")
+          print("Original Foot SHA-256 verification remains enabled.")
           PY
 
       - name: Build minimal aarch64 bootstrap inside Termux Docker builder
