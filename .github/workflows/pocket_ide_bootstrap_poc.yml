@@ -103,7 +103,7 @@ jobs:
           assert props.count(old) == 1, f"Expected 1 occurrence of {old}, found {props.count(old)}"
           props_path.write_text(props.replace(old, new, 1))
 
-          # 2. Neutralize packages/apt/build.sh sources.list so official com.termux repos are never configured
+          # 2. Neutralize packages/apt/build.sh sources.list
           apt_build_path = tp_root / "packages" / "apt" / "build.sh"
           apt_build = apt_build_path.read_text()
           old_sources_block = (
@@ -121,16 +121,17 @@ jobs:
               '\t\techo "# upstream packages target the default Termux prefix."\n'
               '\t} > $TERMUX_PREFIX/etc/apt/sources.list'
           )
-          assert apt_build.count(old_sources_block) == 1, "Failed to locate expected sources.list block in packages/apt/build.sh"
+          assert apt_build.count(old_sources_block) == 1, "Failed to locate expected sources.list block"
           patched_apt_build = apt_build.replace(old_sources_block, new_sources_block, 1)
-          assert "termux.dev" not in patched_apt_build, "Unexpected termux.dev URL remained in packages/apt/build.sh"
+          assert "termux.dev" not in patched_apt_build, "Unexpected termux.dev URL remained"
           apt_build_path.write_text(patched_apt_build)
 
-          # 3. Neutralize official Termux mirror definitions in termux-tools so `pkg` cannot rewrite sources.list
+          # 3. Neutralize official Termux mirror definitions in termux-tools
           tools_build_path = tp_root / "packages" / "termux-tools" / "build.sh"
           tools_build = tools_build_path.read_text()
           marker = 'TERMUX_PKG_CONFFILES="$(cat "$TERMUX_PKG_BUILDDIR/conffiles")"'
-          assert tools_build.count(marker) == 1, "Failed to locate conffiles marker in packages/termux-tools/build.sh"
+          assert tools_build.count(marker) == 1, "Failed to locate conffiles marker"
+
           neutralize_mirrors = (
               '\tTERMUX_PKG_CONFFILES="$(cat "$TERMUX_PKG_BUILDDIR/conffiles")"\n'
               '\tif [ -d "$TERMUX_PREFIX/etc/termux/mirrors" ]; then\n'
@@ -141,24 +142,62 @@ jobs:
           )
           tools_build_path.write_text(tools_build.replace(marker, neutralize_mirrors, 1))
 
-          # 4. Replace Codeberg-generated Foot archive with the official release archive.
-          # Keep the pinned SHA-256 unchanged.
-          foot_build_path = tp_root / "x11-packages" / "foot" / "build.sh"
-          foot_build = foot_build_path.read_text()
+          # 4. Remove optional Foot terminfo source from the ncurses recipe.
+          # This avoids the changing Codeberg Foot archive checksum.
+          # Foot itself is not included in this minimal bootstrap.
 
-          old_foot_url = 'TERMUX_PKG_SRCURL=https://codeberg.org/dnkl/foot/archive/${TERMUX_PKG_VERSION}.tar.gz'
-          new_foot_url = 'TERMUX_PKG_SRCURL=https://codeberg.org/dnkl/foot/releases/download/${TERMUX_PKG_VERSION}/foot-${TERMUX_PKG_VERSION}.tar.gz'
+          ncurses_build_path = tp_root / "packages" / "ncurses" / "build.sh"
+          ncurses_build = ncurses_build_path.read_text()
 
-          expected_foot_sha = 'TERMUX_PKG_SHA256=02072b8f0aaf26907b6b02293c875539ce52fc59079344e7cf811ab03394cfa3'
+          ncurses_replacements = [
+              (
+                  """                    "$(. "$TERMUX_SCRIPTDIR/x11-packages/alacritty/build.sh"; echo "$TERMUX_PKG_VERSION")"
+                    "$(. "$TERMUX_SCRIPTDIR/x11-packages/foot/build.sh"; echo "$TERMUX_PKG_VERSION")")""",
+                  """                    "$(. "$TERMUX_SCRIPTDIR/x11-packages/alacritty/build.sh"; echo "$TERMUX_PKG_VERSION")")"""
+              ),
+              (
+                  """                   "$(. "$TERMUX_SCRIPTDIR/x11-packages/alacritty/build.sh"; echo "$TERMUX_PKG_SRCURL")"
+                   "$(. "$TERMUX_SCRIPTDIR/x11-packages/foot/build.sh"; echo "$TERMUX_PKG_SRCURL")")""",
+                  """                   "$(. "$TERMUX_SCRIPTDIR/x11-packages/alacritty/build.sh"; echo "$TERMUX_PKG_SRCURL")")"""
+              ),
+              (
+                  """                   "$(. "$TERMUX_SCRIPTDIR/x11-packages/alacritty/build.sh"; echo "$TERMUX_PKG_SHA256")"
+                   "$(. "$TERMUX_SCRIPTDIR/x11-packages/foot/build.sh"; echo "$TERMUX_PKG_SHA256")")""",
+                  """                   "$(. "$TERMUX_SCRIPTDIR/x11-packages/alacritty/build.sh"; echo "$TERMUX_PKG_SHA256")")"""
+              ),
+              (
+                  '\tcp "$TERMUX_PKG_TMPDIR"/full-terminfo/f/foot{,+base,-direct} "$TI/f/"\n',
+                  ''
+              ),
+          ]
 
-          assert foot_build.count(old_foot_url) == 1, "Expected original Foot source URL not found"
-          assert foot_build.count(expected_foot_sha) == 1, "Unexpected Foot SHA-256 value; refusing to patch"
+          old_foot_tic_block = (
+              "\n\t# Upstream instructions for building foot's terminfo\n"
+              "\t# See: https://codeberg.org/dnkl/foot/src/branch/master/INSTALL.md#terminfo\n"
+              "\tsed 's/@default_terminfo@/foot/g' \"$TERMUX_PKG_SRCDIR/foot/foot.info\" | \\\n"
+              "\ttic -x -e foot,foot-direct -o \"$TI\" -\n"
+          )
+          ncurses_replacements.append((old_foot_tic_block, ""))
 
-          foot_build = foot_build.replace(old_foot_url, new_foot_url, 1)
-          foot_build_path.write_text(foot_build)
+          for old_text, new_text in ncurses_replacements:
+              count = ncurses_build.count(old_text)
+              if count != 1:
+                  raise SystemExit(
+                      f"Expected exactly one ncurses patch match, found {count}"
+                  )
+              ncurses_build = ncurses_build.replace(old_text, new_text, 1)
 
-          print("Successfully patched package identity, APT isolation, and Foot release URL.")
-          print("Original Foot SHA-256 verification remains enabled.")
+          # Confirm Foot references are gone and other source checksums remain.
+          assert "x11-packages/foot/build.sh" not in ncurses_build
+          assert "TERMUX_PKG_SRCDIR/foot/foot.info" not in ncurses_build
+          assert "full-terminfo/f/foot" not in ncurses_build
+          assert "02072b8f0aaf26907b6b02293c875539ce52fc59079344e7cf811ab03394cfa3" not in ncurses_build
+
+          ncurses_build_path.write_text(ncurses_build)
+
+          print("Successfully patched custom package identity and APT isolation.")
+          print("Removed optional Foot terminfo source from ncurses.")
+          print("All remaining source SHA-256 checks remain enabled.")
           PY
 
       - name: Build minimal aarch64 bootstrap inside Termux Docker builder
