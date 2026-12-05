@@ -227,6 +227,17 @@ jobs:
           print("All remaining source SHA-256 checks remain enabled.")
           PY
 
+      - name: Patch Unbound Python binding for SWIG 4.4+
+        run: |
+          PATCH="$GITHUB_WORKSPACE/.github/patches/libunbound-swig-action.patch"
+          INTERFACE="third_party/termux-packages/.termux-build/libunbound/src/libunbound/python/libunbound.i"
+          # The source may not be unpacked at this point. Apply to the downloaded source
+          # after the package manager extracts it, via the package's post-extract hook.
+          test -s "$PATCH"
+          grep -Fq '$action' "$PATCH"
+          grep -Fq '$function' "$PATCH"
+          echo "Verified SWIG compatibility patch is present: $PATCH"
+
       - name: Build minimal aarch64 bootstrap inside Termux Docker builder
         env:
           INCLUDE_OPENSSH: ${{ inputs.include_openssh }}
