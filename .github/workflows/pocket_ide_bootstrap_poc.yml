@@ -145,53 +145,80 @@ jobs:
           # 4. Remove optional Foot terminfo source from the ncurses recipe.
           # This avoids the changing Codeberg Foot archive checksum.
           # Foot itself is not included in this minimal bootstrap.
-
           ncurses_build_path = tp_root / "packages" / "ncurses" / "build.sh"
-          ncurses_build = ncurses_build_path.read_text()
+          lines = ncurses_build_path.read_text().splitlines(keepends=True)
 
-          ncurses_replacements = [
-              (
-                  """                    "$(. "$TERMUX_SCRIPTDIR/x11-packages/alacritty/build.sh"; echo "$TERMUX_PKG_VERSION")"
-                    "$(. "$TERMUX_SCRIPTDIR/x11-packages/foot/build.sh"; echo "$TERMUX_PKG_VERSION")")""",
-                  """                    "$(. "$TERMUX_SCRIPTDIR/x11-packages/alacritty/build.sh"; echo "$TERMUX_PKG_VERSION")")"""
-              ),
-              (
-                  """                   "$(. "$TERMUX_SCRIPTDIR/x11-packages/alacritty/build.sh"; echo "$TERMUX_PKG_SRCURL")"
-                   "$(. "$TERMUX_SCRIPTDIR/x11-packages/foot/build.sh"; echo "$TERMUX_PKG_SRCURL")")""",
-                  """                   "$(. "$TERMUX_SCRIPTDIR/x11-packages/alacritty/build.sh"; echo "$TERMUX_PKG_SRCURL")")"""
-              ),
-              (
-                  """                   "$(. "$TERMUX_SCRIPTDIR/x11-packages/alacritty/build.sh"; echo "$TERMUX_PKG_SHA256")"
-                   "$(. "$TERMUX_SCRIPTDIR/x11-packages/foot/build.sh"; echo "$TERMUX_PKG_SHA256")")""",
-                  """                   "$(. "$TERMUX_SCRIPTDIR/x11-packages/alacritty/build.sh"; echo "$TERMUX_PKG_SHA256")")"""
-              ),
-              (
-                  '\tcp "$TERMUX_PKG_TMPDIR"/full-terminfo/f/foot{,+base,-direct} "$TI/f/"\n',
-                  ''
-              ),
+          def strip_foot_from_array(src_lines, var_name):
+              prefix = f"{var_name}=("
+              start_idxs = [i for i, ln in enumerate(src_lines) if ln.startswith(prefix)]
+              assert len(start_idxs) == 1, f"Expected 1 {prefix} block, found {len(start_idxs)}"
+              start = start_idxs[0]
+
+              end = None
+              for i in range(start, len(src_lines)):
+                  stripped = src_lines[i].rstrip("\r\n")
+                  if stripped.endswith(")") and (i == start or not stripped.endswith(')"')):
+                      end = i
+                      break
+              assert end is not None, f"Failed to find closing ')' for {var_name}"
+
+              block = src_lines[start : end + 1]
+              assert len(block) == 5, f"Expected 5 entries in {var_name}, found {len(block)}"
+              foot_idxs = [j for j, ln in enumerate(block) if "x11-packages/foot/build.sh" in ln]
+              assert foot_idxs == [4], f"Expected Foot as 5th entry in {var_name}, found {foot_idxs}"
+              assert "x11-packages/kitty/build.sh" in block[2], f"Missing kitty entry in {var_name}"
+              assert "x11-packages/alacritty/build.sh" in block[3], f"Missing alacritty entry in {var_name}"
+
+              # Close the bash array on the 4th entry (alacritty) after dropping Foot.
+              alacritty_nl = "\n" if block[3].endswith("\n") else ""
+              alacritty_body = block[3].rstrip("\r\n")
+              assert alacritty_body.endswith(')"'), f"Unexpected alacritty entry in {var_name}: {alacritty_body!r}"
+              new_block = block[:3] + [alacritty_body + ")" + alacritty_nl]
+              assert len(new_block) == 4, f"Expected 4 entries in {var_name}, found {len(new_block)}"
+              return src_lines[:start] + new_block + src_lines[end + 1 :], new_block
+
+          array_entries = {}
+          for arr_name in ("TERMUX_PKG_VERSION", "TERMUX_PKG_SRCURL", "TERMUX_PKG_SHA256"):
+              lines, array_entries[arr_name] = strip_foot_from_array(lines, arr_name)
+
+          # Bound terminfo removals inside termux_step_post_make_install().
+          fn_starts = [i for i, ln in enumerate(lines) if ln.startswith("termux_step_post_make_install()")]
+          assert len(fn_starts) == 1, f"Expected 1 termux_step_post_make_install(), found {len(fn_starts)}"
+          fn_start = fn_starts[0]
+          fn_end = next((i for i in range(fn_start + 1, len(lines)) if lines[i].rstrip("\r\n") == "}"), None)
+          assert fn_end is not None, "Failed to find closing brace of termux_step_post_make_install()"
+
+          fn_lines = lines[fn_start : fn_end + 1]
+
+          copy_idxs = [i for i, ln in enumerate(fn_lines) if "full-terminfo/f/foot" in ln]
+          assert len(copy_idxs) == 1, f"Expected 1 Foot terminfo copy line, found {len(copy_idxs)}"
+          assert fn_lines[copy_idxs[0]].strip() == 'cp "$TERMUX_PKG_TMPDIR"/full-terminfo/f/foot{,+base,-direct} "$TI/f/"'
+          del fn_lines[copy_idxs[0]]
+
+          tic_idxs = [
+              i for i, ln in enumerate(fn_lines)
+              if ln.strip() == "# Upstream instructions for building foot's terminfo"
           ]
+          assert len(tic_idxs) == 1, f"Expected 1 Foot tic block header, found {len(tic_idxs)}"
+          t = tic_idxs[0]
+          assert t + 3 < len(fn_lines), "Truncated Foot tic block"
+          assert fn_lines[t + 1].strip() == "# See: https://codeberg.org/dnkl/foot/src/branch/master/INSTALL.md#terminfo"
+          assert fn_lines[t + 2].strip() == 'sed \'s/@default_terminfo@/foot/g\' "$TERMUX_PKG_SRCDIR/foot/foot.info" | \\'
+          assert fn_lines[t + 3].strip() == 'tic -x -e foot,foot-direct -o "$TI" -'
+          remove_from = t - 1 if t > 0 and fn_lines[t - 1].strip() == "" else t
+          del fn_lines[remove_from : t + 4]
 
-          old_foot_tic_block = (
-              "\n\t# Upstream instructions for building foot's terminfo\n"
-              "\t# See: https://codeberg.org/dnkl/foot/src/branch/master/INSTALL.md#terminfo\n"
-              "\tsed 's/@default_terminfo@/foot/g' \"$TERMUX_PKG_SRCDIR/foot/foot.info\" | \\\n"
-              "\ttic -x -e foot,foot-direct -o \"$TI\" -\n"
-          )
-          ncurses_replacements.append((old_foot_tic_block, ""))
+          lines = lines[:fn_start] + fn_lines + lines[fn_end + 1 :]
+          ncurses_build = "".join(lines)
 
-          for old_text, new_text in ncurses_replacements:
-              count = ncurses_build.count(old_text)
-              if count != 1:
-                  raise SystemExit(
-                      f"Expected exactly one ncurses patch match, found {count}"
-                  )
-              ncurses_build = ncurses_build.replace(old_text, new_text, 1)
-
-          # Confirm Foot references are gone and other source checksums remain.
-          assert "x11-packages/foot/build.sh" not in ncurses_build
-          assert "TERMUX_PKG_SRCDIR/foot/foot.info" not in ncurses_build
-          assert "full-terminfo/f/foot" not in ncurses_build
-          assert "02072b8f0aaf26907b6b02293c875539ce52fc59079344e7cf811ab03394cfa3" not in ncurses_build
+          # Verify 4 aligned array entries, preserved checksums/terminals, and no Foot references.
+          for arr_name, entries in array_entries.items():
+              assert len(entries) == 4, f"{arr_name} should have 4 entries, got {len(entries)}"
+              assert "x11-packages/kitty/build.sh" in entries[2]
+              assert "x11-packages/alacritty/build.sh" in entries[3]
+          assert "ec6122c3b8ab930d1477a1dbfd90299e9f715555a98b6e6805d5ae1b0d72becd" in array_entries["TERMUX_PKG_SHA256"][0]
+          assert "aaa13fcbc149fe0f3f391f933279580f74a96fd312d6ed06b8ff03c2d46672e8" in array_entries["TERMUX_PKG_SHA256"][1]
+          assert "foot" not in ncurses_build.lower(), "Unexpected Foot reference remained in packages/ncurses/build.sh"
 
           ncurses_build_path.write_text(ncurses_build)
 
