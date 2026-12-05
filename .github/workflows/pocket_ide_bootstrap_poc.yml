@@ -227,6 +227,24 @@ jobs:
           print("All remaining source SHA-256 checks remain enabled.")
           PY
 
+      - name: Fix archived DocBook XML source mirror
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          recipe = Path("third_party/termux-packages/packages/docbook-xml/build.sh")
+          text = recipe.read_text()
+          old = "https://docbook.org/xml/"
+          new = "https://archive.docbook.org/xml/"
+          count = text.count(old)
+          assert count == 5, f"Expected 5 DocBook XML archive URLs, found {count}"
+          text = text.replace(old, new)
+          assert old not in text
+          assert text.count(new) == 5
+          recipe.write_text(text)
+          print(f"Updated {count} DocBook XML source URLs to the official archive mirror; SHA-256 checks are unchanged.")
+          PY
+
       - name: Add Unbound Python binding compatibility patch for SWIG 4.4+
         run: |
           PATCH="$GITHUB_WORKSPACE/.github/patches/libunbound-swig-action.patch"
